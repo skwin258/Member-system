@@ -858,3 +858,33 @@ test('BC member access claims one free article and atomically charges a second o
     assert.equal(sqlite.prepare("SELECT SUM(delta_s) AS delta FROM wallet_logs WHERE action='bc_article_unlock'").get().delta, -1000);
   } finally { sqlite.close(); }
 });
+
+test('trusted BC sessions expire after 30 minutes without passive activity extending the session', async () => {
+  const { db, sqlite } = database();
+  const worker = await isolate();
+  const key = 'test-only-key'.repeat(3);
+  const env = { raffle_db: db, BC_MEMBER_KEY: key };
+  try {
+    await worker.fetch(request(), env);
+    const now = Date.now();
+    sqlite.exec("INSERT INTO users(id,username,password) VALUES(1,'idle-member','test')");
+    const add = sqlite.prepare("INSERT INTO user_sessions(token,user_id,username,last_client_activity_at) VALUES (?,1,'idle-member',?)");
+    add.run('bc', now - 20 * 60_000);
+    add.run('sk', now - 20 * 60_000);
+    add.run('expired', now - 30 * 60_000);
+    const me = (token, trusted, active = 0) => worker.fetch(new Request('https://api.skclub.vip/auth/me', {
+      headers: {
+        Authorization: 'Bearer ' + token,
+        ...(trusted && { 'x-bc-member-key': key }),
+        ...(active && { 'x-client-activity-at': String(active) }),
+      },
+    }), env);
+    const valid = await me('bc', true);
+    assert.equal(valid.status, 200);
+    assert.equal((await valid.json()).lastActivityAt, now - 20 * 60_000);
+    assert.equal((await me('sk', false)).status, 401);
+    assert.equal((await me('expired', true, now)).status, 401);
+    const refreshed = await me('bc', true, now);
+    assert.equal((await refreshed.json()).lastActivityAt, now);
+  } finally { sqlite.close(); }
+});

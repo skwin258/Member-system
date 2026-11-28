@@ -1,4 +1,4 @@
-import { BC_ARTICLE_SCHEMA, handleBcArticleAccess } from "./bc-article-access.js";
+import { BC_ARTICLE_SCHEMA, handleBcArticleAccess, hasBcMemberKey } from "./bc-article-access.js";
 import { MEMBER_NOTIFICATION_SCHEMA, handleMemberNotifications, memberNotification, runMemberChange, purgeRejectedProofs, purgeExpiredNotifications } from "./member-notifications.js";
 import { AUDIT_SCHEMA } from "./audit-schema.js";
 import { hashPassword, checkPassword } from "./passwords.js";
@@ -46,6 +46,7 @@ function hotCacheDel(prefix) {
 }
 
 const USER_INACTIVITY_LIMIT_MS = 10 * 60 * 1000;
+const BC_INACTIVITY_LIMIT_MS = 30 * 60 * 1000;
 
 function parseClientActivityHeader(request) {
   const raw = String(request.headers.get("x-client-activity-at") || "").trim();
@@ -1500,7 +1501,8 @@ const getWheelPrizes = async () => {
         const lastClientActivityAt = Number(sess.last_client_activity_at || 0);
         const nowMs = Date.now();
 
-        if (lastClientActivityAt > 0 && nowMs - lastClientActivityAt > USER_INACTIVITY_LIMIT_MS) {
+        const inactivityLimit = hasBcMemberKey(request, env) ? BC_INACTIVITY_LIMIT_MS : USER_INACTIVITY_LIMIT_MS;
+        if (lastClientActivityAt > 0 && nowMs - lastClientActivityAt >= inactivityLimit) {
           await db.prepare("DELETE FROM user_sessions WHERE token=?").bind(token).run();
           return null;
         }
@@ -1695,6 +1697,7 @@ if (Number(user.created_by_admin_id || 0) > 0) {
 
 return json({
   success: true,
+  ...(hasBcMemberKey(request, env) && { lastActivityAt: Number(sess.last_client_activity_at || 0) }),
   user: {
     id: Number(user.id || 0),
     username: String(user.username || ""),

@@ -22,14 +22,16 @@ export const BC_ARTICLE_SCHEMA = [
   END`,
 ];
 
+export function hasBcMemberKey(request, env) {
+  const key = Buffer.from(env.BC_MEMBER_KEY || "");
+  const provided = Buffer.from(request.headers.get("x-bc-member-key") || "");
+  return key.length >= 32 && key.length === provided.length && timingSafeEqual(key, provided);
+}
+
 export async function handleBcArticleAccess({ request, db, env, requireUser, json }) {
   const respond = (data, status = 200) => json(data, { status, headers: { "Cache-Control": "private, no-store" } });
   if (request.method !== "POST") return respond({ error: "Method not allowed" }, 405);
-  const key = Buffer.from(env.BC_MEMBER_KEY || "");
-  const provided = Buffer.from(request.headers.get("x-bc-member-key") || "");
-  if (key.length < 32 || key.length !== provided.length || !timingSafeEqual(key, provided)) {
-    return respond({ error: "Forbidden" }, 403);
-  }
+  if (!hasBcMemberKey(request, env)) return respond({ error: "Forbidden" }, 403);
   const session = await requireUser();
   if (!session) return respond({ error: "請先登入會員。" }, 401);
   const body = await request.json().catch(() => null);
