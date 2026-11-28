@@ -17,7 +17,7 @@ function database() {
     let values = [];
     return {
       bind(...args) { values = args; return this; },
-      execute() { const value = stmt().run(...values); return { success: true, meta: { changes: Number(value.changes), last_row_id: Number(value.lastInsertRowid) } }; },
+      execute() { if (/^SELECT/i.test(sql)) return { success: true, results: stmt().all(...values) }; const value = stmt().run(...values); return { success: true, meta: { changes: Number(value.changes), last_row_id: Number(value.lastInsertRowid) } }; },
       async run() { return this.execute(); },
       async first() { return stmt().get(...values) || null; },
       async all() { return { results: stmt().all(...values) }; },
@@ -427,7 +427,7 @@ test('a schema version change reruns initialization, then marks the completed ve
     const response = await (await isolate()).fetch(request(), { raffle_db: data.db });
     assert.equal(response.status, 200);
     assert.ok(data.queries.length > 100);
-    assert.equal(data.sqlite.prepare("SELECT value FROM app_schema_state WHERE key='schema_version'").get().value, '2026-11-08.notifications-v9');
+    assert.equal(data.sqlite.prepare("SELECT value FROM app_schema_state WHERE key='schema_version'").get().value, '2026-11-28.bc-articles-v10');
   } finally { data.sqlite.close(); }
 });
 
@@ -817,5 +817,44 @@ test('activity fields persist, daily limits reset, promotions are sanitized and 
       assert.match(JSON.stringify(result), /<b>優惠<\/b>/);
       assert.doesNotMatch(JSON.stringify(result), /onerror|javascript:|<script|alert\(1\)/);
     }
+  } finally { sqlite.close(); }
+});
+
+test('BC member access claims one free article and atomically charges a second only once', async () => {
+  const { db, sqlite } = database();
+  const worker = await isolate();
+  const key = 'test-only-key'.repeat(3);
+  const env = { raffle_db: db, BC_MEMBER_KEY: key };
+  try {
+    await worker.fetch(request(), env);
+    sqlite.exec(`INSERT INTO users(id,username,password,s_balance) VALUES(1,'test-member','test',1600);
+      INSERT INTO user_sessions(token,user_id,username) VALUES ('member',1,'test-member');`);
+    const first = crypto.randomUUID();
+    const second = crypto.randomUUID();
+    const third = crypto.randomUUID();
+    async function access(articleId, action, suppliedKey = key, token = 'member') {
+      const response = await worker.fetch(new Request('https://api.skclub.vip/integrations/bc/articles/access', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + token, 'x-bc-member-key': suppliedKey, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ articleId, action, day: '2026-11-28' }),
+      }), env);
+      return { status: response.status, ...await response.json() };
+    }
+    assert.equal((await access(first, 'status', 'invalid')).status, 403);
+    assert.equal((await access(first, 'status', key, 'expired')).status, 401);
+    assert.deepEqual(await access(first, 'status'), { status: 200, cost: 0, balance: 1600, unlocked: false });
+    assert.equal((await access(second, 'paid')).status, 409);
+    assert.equal((await access(second, 'free')).balance, 1600);
+    assert.equal((await access(first, 'free')).status, 409);
+    assert.equal((await access(first, 'status')).cost, 1000);
+
+    sqlite.exec("CREATE TRIGGER reject_bc_log BEFORE INSERT ON wallet_logs WHEN NEW.action='bc_article_unlock' BEGIN SELECT RAISE(ABORT, 'test log failure'); END");
+    assert.equal((await access(first, 'paid')).status, 500);
+    assert.deepEqual(await access(first, 'status'), { status: 200, cost: 1000, balance: 1600, unlocked: false });
+    sqlite.exec('DROP TRIGGER reject_bc_log');
+    const results = await Promise.all([access(first, 'paid'), access(first, 'paid')]);
+    assert.ok(results.every(result => result.unlocked && result.balance === 600));
+    assert.equal((await access(third, 'paid')).status, 422);
+    assert.equal(sqlite.prepare("SELECT SUM(delta_s) AS delta FROM wallet_logs WHERE action='bc_article_unlock'").get().delta, -1000);
   } finally { sqlite.close(); }
 });

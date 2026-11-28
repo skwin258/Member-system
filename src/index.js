@@ -1,3 +1,4 @@
+import { BC_ARTICLE_SCHEMA, handleBcArticleAccess } from "./bc-article-access.js";
 import { MEMBER_NOTIFICATION_SCHEMA, handleMemberNotifications, memberNotification, runMemberChange, purgeRejectedProofs, purgeExpiredNotifications } from "./member-notifications.js";
 import { AUDIT_SCHEMA } from "./audit-schema.js";
 import { hashPassword, checkPassword } from "./passwords.js";
@@ -18,7 +19,7 @@ import { REDPACKET_SCHEMA, parseRedpacketConfig, redpacketConfigError, handleRed
 const __BOOTSTRAP_STATE__ = { promise: null };
 // Bump when changing the schema/bootstrap below. Persisted in D1 so a new
 // Worker isolate does not repeat hundreds of schema/seed queries on first load.
-const SCHEMA_VERSION = '2026-11-08.notifications-v9';
+const SCHEMA_VERSION = '2026-11-28.bc-articles-v10';
 
 const __HOT_CACHE__ = new Map();
 
@@ -71,9 +72,16 @@ async function ensureBootstrapped(db) {
       // database error must not trigger schema changes or be marked successful.
       if (!/no such table:\s*app_schema_state/i.test(String(error?.message || error))) throw error;
     }
-    const updateSchemaVersion = () => db.prepare(
+    const updateSchemaVersion = () => db.batch([
+      ...BC_ARTICLE_SCHEMA.map(sql => db.prepare(sql)),
+      db.prepare(
       "INSERT INTO app_schema_state (key,value) VALUES ('schema_version',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
-    ).bind(SCHEMA_VERSION).run();
+    ).bind(SCHEMA_VERSION),
+    ]);
+    if (previousVersion === "2026-11-08.notifications-v9") {
+      await updateSchemaVersion();
+      return;
+    }
     const ensureShopAdminSchema = async () => {
       const { results } = await db.prepare('PRAGMA table_info(shop_products)').all();
       for (const name of ['reward_discount', 'reward_welfare']) {
@@ -1722,6 +1730,9 @@ return json({
  * Routes
  * ========================= */
 if (url.pathname === "/" && request.method === "GET") return text("OK");
+if (url.pathname === "/integrations/bc/articles/access") {
+  return await handleBcArticleAccess({ request, db, env, requireUser, json });
+}
 const memberNotifications = await handleMemberNotifications({ request, url, db, requireUser, json, forbid });
 if (memberNotifications) return memberNotifications;
 const dailyTaskResponse = await handleDailyTasks({ request, url, db, env, requireUser, requireAdmin, isSuperAdmin, json, forbid });
